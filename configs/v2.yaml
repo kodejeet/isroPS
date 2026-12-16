@@ -1,0 +1,98 @@
+# CHANDRAMAP V2.0 Multimodal Pipeline Configuration
+pipeline:
+  name: "v2_enhanced"
+  version: "v2"
+  random_seed: 42
+  device: "cpu"
+
+preprocessing:
+  clahe:
+    enabled: true
+    clip_limit: 3.0
+    tile_grid_size: [8, 8]
+  normalization:
+    enabled: true
+    method: "percentile"
+    percentile_low: 0.5
+    percentile_high: 99.5
+
+feature_extraction:
+  method: "xfeat"
+  xfeat:
+    top_k: 4096
+    detection_threshold: 0.05
+    device: "cpu"
+    weights_path: "models/xfeat/xfeat.pt"
+
+matching:
+  # Default: robust descriptor matching on XFeat descriptors (Lowe ratio +
+  # reciprocal cross-check). The custom FastMapGlue attention matcher has
+  # unverified training provenance and is opt-in only via method: "mapglue".
+  method: "descriptor"
+  descriptor:
+    norm_type: "L2"
+    ratio_test_threshold: 0.75
+    cross_check: true
+  mapglue:
+    match_threshold: 0.1
+    filter_mutual: true
+    device: "cpu"
+    weights_path: "models/mapglue/fastmapglue.pt"
+  spatial_selection:
+    enabled: true
+    grid_rows: 8
+    grid_cols: 8
+    top_k: 10
+
+geometry:
+  # "auto" dynamically resolves model_type from sensor profile:
+  # - Framing cameras (TMC-2): "homography" (planar perspective model)
+  # - Pushbroom line-scanners (IIRS, OHRC): "affine" (prevents non-linear projective singularities)
+  model_type: "auto"
+  estimator: "magsac"
+  magsac:
+    reproj_threshold: 3.0
+    max_iters: 2000
+    confidence: 0.99
+
+crater:
+  enabled: true
+  detector:
+    method: "hybrid"
+    min_radius: 6
+    max_radius: 120
+    param1: 50.0
+    param2: 28.0
+    min_confidence: 0.25
+    max_craters: 100
+    conf_threshold: 0.25
+    iou_threshold: 0.45
+    device: "cpu"
+    weights_path: "models/cnsfm/crater_yolov9.pt"
+  cnsfm:
+    k: 15
+    eta_deg: 25.0
+    epsilon_px: 5.0
+    xi_min: 3
+    ratio_threshold: 0.90
+    # Scale disparity tolerance relative to the GSD-normalized expected pixel
+    # scale (source_gsd_m / reference_gsd_m).
+    rho_scale: 3.0
+    reproj_threshold: 4.0
+    max_structural_dist: 0.60
+
+evaluation:
+  grid_rows: 4
+  grid_cols: 4
+
+processing:
+  max_dimension: 4096
+  tiling:
+    enabled: false
+    tile_size: [512, 512]
+    overlap: 64
+
+output:
+  save_visualizations: true
+  save_metrics_json: true
+  output_dir: "./outputs"

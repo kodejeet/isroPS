@@ -14,7 +14,7 @@ from lunar_correspondence.features.rift_features import RIFTFeatureExtractor
 from lunar_correspondence.features.sift_features import SIFTFeatureExtractor
 from lunar_correspondence.geometry.block_geometry import estimate_block_geometry
 from lunar_correspondence.geometry.homography import compute_reprojection_errors
-from lunar_correspondence.geometry.ransac import estimate_geometric_model
+from lunar_correspondence.geometry.ransac import estimate_geometric_model, is_valid_homography
 from lunar_correspondence.geometry.refinement import refine_subpixel
 from lunar_correspondence.geometry.transforms import warp_image
 from lunar_correspondence.io.metadata import (
@@ -32,7 +32,7 @@ from lunar_correspondence.matching.rift_matcher import RIFTMatcher
 from lunar_correspondence.matching.spatial_selection import select_spatial_matches
 from lunar_correspondence.preprocessing.enhancement import apply_clahe
 from lunar_correspondence.preprocessing.normalization import create_feature_image
-from lunar_correspondence.preprocessing.tiling import generate_tiles
+from lunar_correspondence.preprocessing.tiling import deduplicate_features, generate_tiles
 from lunar_correspondence.profiles.sensor_profile import SensorProfile, get_sensor_profile
 
 
@@ -170,6 +170,9 @@ class RegistrationPipeline:
 
         merged_kps = np.vstack(all_kps).astype(np.float32)
         merged_descs = np.vstack(all_descs) if all_descs else None
+        merged_kps, merged_descs, _ = deduplicate_features(
+            merged_kps, descriptors=merged_descs, radius=2.0
+        )
         return FeatureSet(
             keypoints=merged_kps,
             descriptors=merged_descs,
@@ -244,23 +247,32 @@ class RegistrationPipeline:
         norm_cfg = self.config.get("preprocessing", {}).get("normalization", {})
         is_float_source = np.issubdtype(source_image.array.dtype, np.floating)
         is_float_ref = np.issubdtype(reference_image.array.dtype, np.floating)
+        is_uint8_source = source_image.array.dtype == np.uint8
+        is_uint8_ref = reference_image.array.dtype == np.uint8
         prof_rad = self.profile.radiometry if self.profile else None
+        # Normalize both modalities through the same radiometric path whenever
+        # either input is not 8-bit; otherwise uint16/float and uint8 would be
+        # preprocessed asymmetrically and refinement would run on different
+        # intensity spaces than feature extraction.
         use_norm = (
             norm_cfg.get("enabled", False)
             or is_float_source
             or is_float_ref
+            or not is_uint8_source
+            or not is_uint8_ref
             or (prof_rad is not None and prof_rad.method == "percentile")
         )
 
         if use_norm:
             method = norm_cfg.get(
                 "method",
-                prof_rad.method if prof_rad else ("percentile" if is_float_source else "minmax"),
+                prof_rad.method if prof_rad else ("percentile" if (is_float_source or is_float_ref) else "minmax"),
             )
             p_low = norm_cfg.get("percentile_low", prof_rad.p_low if prof_rad else 0.5)
             p_high = norm_cfg.get("percentile_high", prof_rad.p_high if prof_rad else 99.5)
             mask_neg = norm_cfg.get(
-                "mask_negatives", prof_rad.mask_negatives if prof_rad else is_float_source
+                "mask_negatives",
+                prof_rad.mask_negatives if prof_rad else (is_float_source or is_float_ref),
             )
             apply_c = norm_cfg.get("apply_clahe", self.clahe_enabled)
 
@@ -276,10 +288,10 @@ class RegistrationPipeline:
             )
             ref_feat_img, _ = create_feature_image(
                 reference_image.array,
-                method=method if is_float_ref else "minmax",
+                method=method,
                 p_low=p_low,
                 p_high=p_high,
-                mask_negatives=False,
+                mask_negatives=mask_neg,
                 apply_clahe=apply_c,
                 clahe_clip_limit=self.clahe_clip_limit,
                 clahe_grid_size=self.clahe_grid_size,
@@ -321,8 +333,12 @@ class RegistrationPipeline:
         ref_min = float(np.nanmin(reference_image.array))
         ref_max = float(np.nanmax(reference_image.array))
         neg_count = int(np.sum(source_image.array < 0)) if is_float_source else 0
-        src_prep_desc = "Percentile norm + CLAHE" if use_norm else ("CLAHE" if self.clahe_enabled else "Pass-through")
-        ref_prep_desc = "MinMax norm + CLAHE" if use_norm else ("CLAHE" if self.clahe_enabled else "Pass-through")
+        if use_norm:
+            norm_label = f"{method.capitalize()} norm" + (" + CLAHE" if apply_c else "")
+        else:
+            norm_label = "CLAHE" if self.clahe_enabled else "Pass-through"
+        src_prep_desc = norm_label
+        ref_prep_desc = norm_label
 
         self.logger.log_preprocessing(
             src_prep=src_prep_desc,
@@ -379,6 +395,10 @@ class RegistrationPipeline:
         t_match_elapsed = time.time() - t_match_start
 
         # 2b. Spatial Match Selection (prior to RANSAC)
+        raw_cnt = len(raw_match_set.source_points)
+        raw_match_set.raw_matches = raw_cnt
+        raw_match_set.selected_matches = raw_cnt
+
         match_cfg = self.config.get("matching", {})
         spatial_cfg = match_cfg.get("spatial_selection", {})
         filter_desc = None
@@ -398,10 +418,14 @@ class RegistrationPipeline:
         else:
             match_set = raw_match_set
 
+        selected_cnt = len(match_set.source_points)
+        match_set.raw_matches = raw_cnt
+        match_set.selected_matches = selected_cnt
+
         ratio_thresh = match_cfg.get("descriptor", {}).get("ratio_test_threshold", 0.82)
         self.logger.log_matching(
             matcher_name=matcher_name,
-            raw_matches=len(raw_match_set.source_points),
+            raw_matches=raw_cnt,
             elapsed_sec=t_match_elapsed,
             filtered_matches=len(match_set.source_points),
             filter_method=filter_desc,
@@ -430,6 +454,8 @@ class RegistrationPipeline:
                 local_model=local_model,
                 reproj_threshold=reproj_thresh,
                 max_iters=int(ransac_cfg.get("max_iters", 2000)),
+                domain_size=(source_image.width, source_image.height),
+                ref_size=(reference_image.width, reference_image.height),
             )
 
             # Fit composite transformation matrix for downstream components
@@ -474,6 +500,8 @@ class RegistrationPipeline:
                 max_iters=ransac_cfg.get("max_iters", 2000),
                 confidence=ransac_cfg.get("confidence", 0.99),
                 random_seed=self.random_seed,
+                domain_size=(source_image.width, source_image.height),
+                ref_size=(reference_image.width, reference_image.height),
             )
 
         # Update match_set inlier_mask
@@ -536,14 +564,16 @@ class RegistrationPipeline:
             inliers_src = match_set.source_points[geometric_model.inlier_mask]
             inliers_ref = match_set.reference_points[geometric_model.inlier_mask]
 
+            # Refine against the same normalized/processed intensity space used
+            # for feature extraction, not raw radiance arrays.
             refined_src = refine_subpixel(
-                image_array=source_image.array,
+                image_array=src_to_process.array,
                 keypoints_xy=inliers_src,
                 win_size=win_size,
                 zero_zone=zero_zone,
             )
             refined_ref = refine_subpixel(
-                image_array=reference_image.array,
+                image_array=ref_to_process.array,
                 keypoints_xy=inliers_ref,
                 win_size=win_size,
                 zero_zone=zero_zone,
@@ -553,17 +583,59 @@ class RegistrationPipeline:
             match_set.source_points[geometric_model.inlier_mask] = refined_src
             match_set.reference_points[geometric_model.inlier_mask] = refined_ref
 
-            # Recompute reprojection errors on refined inlier points under current model
-            post_errors = compute_reprojection_errors(
-                refined_src, refined_ref, geometric_model.transform_matrix
+            # Refit the geometric model on the refined inlier correspondences so
+            # the reported transform and residuals stay mutually consistent.
+            inlier_mask = np.asarray(geometric_model.inlier_mask, dtype=bool)
+            model_for_refit = geometric_model.model_type
+            refit_matrix = None
+            if model_for_refit not in ("block_affine", "block_homography") and len(refined_src) >= (4 if model_for_refit == "homography" else 3):
+                try:
+                    if model_for_refit == "homography":
+                        cand, _ = cv2.findHomography(
+                            refined_src.astype(np.float64),
+                            refined_ref.astype(np.float64),
+                            method=0,
+                        )
+                        if cand is not None and is_valid_homography(
+                            cand,
+                            domain_size=(source_image.width, source_image.height),
+                            ref_size=(reference_image.width, reference_image.height),
+                        ):
+                            refit_matrix = cand
+                    else:
+                        cand, _ = cv2.estimateAffine2D(
+                            refined_src.astype(np.float64),
+                            refined_ref.astype(np.float64),
+                            method=0,
+                        )
+                        if cand is not None and np.all(np.isfinite(cand)):
+                            cand_h = np.vstack([cand, [0.0, 0.0, 1.0]])
+                            if is_valid_homography(
+                                cand_h,
+                                domain_size=(source_image.width, source_image.height),
+                                ref_size=(reference_image.width, reference_image.height),
+                            ):
+                                refit_matrix = cand_h
+                except cv2.error:
+                    refit_matrix = None
+
+            if refit_matrix is not None:
+                geometric_model.transform_matrix = np.asarray(refit_matrix, dtype=np.float32)
+
+            # Recompute full residuals under the (possibly refitted) model.
+            all_errors = compute_reprojection_errors(
+                match_set.source_points,
+                match_set.reference_points,
+                geometric_model.transform_matrix,
             )
+            post_errors = all_errors[inlier_mask]
+            post_errors = post_errors[np.isfinite(post_errors)]
             post_refinement_rmse = (
                 float(np.sqrt(np.mean(post_errors**2)))
                 if len(post_errors) > 0
                 else None
             )
-            if geometric_model.reprojection_errors is not None:
-                geometric_model.reprojection_errors[geometric_model.inlier_mask] = post_errors
+            geometric_model.reprojection_errors = all_errors.astype(np.float32)
 
         # Stage 7: refinement
         subpix_on = subpix_cfg.get("enabled", False) and inlier_count > 0
@@ -611,7 +683,16 @@ class RegistrationPipeline:
             pre_refinement_rmse_pixels=pre_refinement_rmse,
             post_refinement_rmse_pixels=post_refinement_rmse,
             reference_gsd_m=ref_gsd,
+            raw_matches=raw_cnt,
+            selected_matches=selected_cnt,
+            source_shape=(source_image.height, source_image.width),
         )
+
+        # Populate truthful method/estimator provenance for exports & benchmarks.
+        eval_result.feature_method = feat_method_name
+        eval_result.matcher_method = matcher_name
+        eval_result.robust_estimator = geometric_model.estimator_name or "RANSAC"
+        eval_result.estimator_params = geometric_model.estimator_params
 
         # Stage 8: evaluation
         self.logger.log_evaluation(
@@ -645,11 +726,13 @@ def run_registration(
     source: ImageData,
     reference: ImageData,
     config: dict[str, Any],
+    version: str | None = None,
 ) -> tuple[RegistrationResult, EvaluationResult]:
     """Single entry point function for registering two ImageData objects.
 
-    All callers (run_baseline.py, scripts/register.py, app.py) MUST call this function.
+    All callers (run_baseline.py, scripts/register.py, app.py) call this function.
     Handles optional downsampling for large images if processing.max_dimension is set in config.
+    Dispatches to RegistrationPipeline (V1 baseline) or RegistrationPipelineV2 (V2 enhanced).
     """
     max_dim = config.get("processing", {}).get("max_dimension", None)
 
@@ -682,7 +765,101 @@ def run_registration(
                 array=ref_arr_ds, path=reference.path, metadata=reference.metadata
             )
 
-    pipeline = RegistrationPipeline(config)
+    req_version = (
+        version
+        or config.get("version")
+        or config.get("pipeline", {}).get("version", "v1")
+    )
+    if str(req_version).lower() in ["v2", "v2.0", "enhanced"]:
+        from lunar_correspondence.pipeline_v2 import RegistrationPipelineV2
+
+        pipeline = RegistrationPipelineV2(config)
+    else:
+        pipeline = RegistrationPipeline(config)
+
     reg_result, eval_result = pipeline.run(source_to_process, ref_to_process)
+
+    if scale_factor != 1.0:
+        # Map processing-space coordinates, transform matrices, and residuals
+        # back to full-resolution native pixel coordinates.
+        src_sx = float(source_to_process.width) / float(source.width)
+        src_sy = float(source_to_process.height) / float(source.height)
+        ref_sx = float(ref_to_process.width) / float(reference.width)
+        ref_sy = float(ref_to_process.height) / float(reference.height)
+
+        T_src = np.diag([src_sx, src_sy, 1.0])
+        T_ref_inv = np.diag([1.0 / ref_sx, 1.0 / ref_sy, 1.0])
+
+        model = reg_result.geometric_model
+        H_proc = np.asarray(model.transform_matrix, dtype=np.float64)
+        if H_proc.shape == (2, 3):
+            H_proc = np.vstack([H_proc, [0.0, 0.0, 1.0]])
+        if H_proc.shape == (3, 3) and np.all(np.isfinite(H_proc)):
+            H_native = T_ref_inv @ H_proc @ T_src
+            model.transform_matrix = H_native.astype(np.float32)
+
+        block_model = getattr(model, "block_model", None)
+        if block_model is not None:
+            for blk in getattr(block_model, "blocks", []):
+                Hb = np.asarray(blk.transform_matrix, dtype=np.float64)
+                if Hb.shape == (2, 3):
+                    Hb = np.vstack([Hb, [0.0, 0.0, 1.0]])
+                if Hb.shape == (3, 3) and np.all(np.isfinite(Hb)):
+                    blk.transform_matrix = (T_ref_inv @ Hb @ T_src).astype(np.float32)
+                blk.y_start = float(blk.y_start) / src_sy
+                blk.y_end = float(blk.y_end) / src_sy
+
+        match_set = reg_result.match_set
+        if len(match_set.source_points) > 0:
+            sp = np.asarray(match_set.source_points, dtype=np.float64).copy()
+            sp[:, 0] *= src_sx
+            sp[:, 1] *= src_sy
+            match_set.source_points = sp.astype(np.float32)
+        if len(match_set.reference_points) > 0:
+            rp = np.asarray(match_set.reference_points, dtype=np.float64).copy()
+            rp[:, 0] *= ref_sx
+            rp[:, 1] *= ref_sy
+            match_set.reference_points = rp.astype(np.float32)
+
+        ref_scale_mean = 0.5 * (ref_sx + ref_sy)
+        if model.reprojection_errors is not None:
+            model.reprojection_errors = (
+                np.asarray(model.reprojection_errors, dtype=np.float64) * ref_scale_mean
+            ).astype(np.float32)
+
+        # Scale pixel-space metrics to native reference pixels; physical meter
+        # metrics are recomputed against the native reference GSD.
+        def _scale_px(val: float | None) -> float | None:
+            return float(val) * ref_scale_mean if val is not None else None
+
+        eval_result.rmse_pixels = _scale_px(eval_result.rmse_pixels)
+        eval_result.median_error_pixels = _scale_px(eval_result.median_error_pixels)
+        eval_result.p90_error_pixels = _scale_px(eval_result.p90_error_pixels)
+        eval_result.pre_refinement_rmse_pixels = _scale_px(
+            eval_result.pre_refinement_rmse_pixels
+        )
+        eval_result.post_refinement_rmse_pixels = _scale_px(
+            eval_result.post_refinement_rmse_pixels
+        )
+
+        gsd = eval_result.reference_gsd_m
+        if gsd is not None:
+            eval_result.rmse_meters = (
+                eval_result.rmse_pixels * gsd
+                if eval_result.rmse_pixels is not None
+                else None
+            )
+            eval_result.median_error_meters = (
+                eval_result.median_error_pixels * gsd
+                if eval_result.median_error_pixels is not None
+                else None
+            )
+            eval_result.p90_error_meters = (
+                eval_result.p90_error_pixels * gsd
+                if eval_result.p90_error_pixels is not None
+                else None
+            )
+
     eval_result.scale_factor = scale_factor
     return reg_result, eval_result
+

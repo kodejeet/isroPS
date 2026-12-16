@@ -12,13 +12,20 @@ def normalize_to_uint8(array: np.ndarray) -> np.ndarray:
         return array.copy()
 
     arr = array.astype(np.float32)
-    min_val, max_val = np.min(arr), np.max(arr)
+    finite = np.isfinite(arr)
+    if not np.any(finite):
+        return np.zeros(arr.shape, dtype=np.uint8)
+
+    finite_vals = arr[finite]
+    min_val = float(np.min(finite_vals))
+    max_val = float(np.max(finite_vals))
 
     if max_val > min_val:
         normalized = (arr - min_val) / (max_val - min_val) * 255.0
     else:
         normalized = np.zeros_like(arr)
 
+    normalized = np.nan_to_num(normalized, nan=0.0, posinf=255.0, neginf=0.0)
     return np.clip(normalized, 0, 255).astype(np.uint8)
 
 
@@ -106,14 +113,15 @@ def create_feature_image(
         else:
             norm = np.zeros_like(arr_f)
 
-    res_8u = norm.astype(np.uint8)
+    norm = np.nan_to_num(norm, nan=0.0, posinf=255.0, neginf=0.0)
+    res_8u = np.clip(norm, 0, 255).astype(np.uint8)
 
-    # Optional CLAHE on feature image
+    # Optional CLAHE on feature image; never request more tiles than image pixels.
     if apply_clahe:
-        grid_r = min(clahe_grid_size[0], max(1, res_8u.shape[0] // 8))
-        grid_c = min(clahe_grid_size[1], max(1, res_8u.shape[1] // 8))
-        grid_r = max(2, grid_r)
-        grid_c = max(2, grid_c)
+        grid_r = max(1, min(int(clahe_grid_size[0]), max(1, res_8u.shape[0] // 8)))
+        grid_c = max(1, min(int(clahe_grid_size[1]), max(1, res_8u.shape[1] // 8)))
+        grid_r = min(grid_r, max(1, res_8u.shape[0]))
+        grid_c = min(grid_c, max(1, res_8u.shape[1]))
         clahe = cv2.createCLAHE(clipLimit=clahe_clip_limit, tileGridSize=(grid_c, grid_r))
         res_8u = clahe.apply(res_8u)
 

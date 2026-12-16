@@ -115,6 +115,13 @@ def main():
     parser.add_argument(
         "--output-dir", type=str, default="./outputs", help="Output directory"
     )
+    parser.add_argument(
+        "--version",
+        type=str,
+        choices=["v1", "v2"],
+        default=None,
+        help="Pipeline version: 'v1' (classical) or 'v2' (learned + MAGSAC++ + CNSFM)",
+    )
     args = parser.parse_args()
 
     print("==========================================================")
@@ -122,8 +129,14 @@ def main():
     print("==========================================================")
 
     # Load configuration with deep merging
-    config = load_config(args.config, args.override_config)
-    print(f"[*] Loaded configuration: pipeline='{config['pipeline']['name']}'")
+    cfg_path = args.config
+    if args.version == "v2" and args.config == "./configs/default.yaml":
+        cfg_path = "./configs/v2.yaml"
+    config = load_config(cfg_path, args.override_config)
+    if args.version:
+        config["version"] = args.version
+    print(f"[*] Loaded configuration: pipeline='{config['pipeline']['name']}' (version={config.get('version', 'v1')})")
+
 
     # Generate synthetic image pair
     print("[*] Generating synthetic lunar demo pair in ./data/examples/...")

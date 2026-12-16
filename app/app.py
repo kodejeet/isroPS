@@ -391,6 +391,23 @@ def main():
             key="select_sensor_profile",
         )
 
+        # Registration Engine Selector (V1 vs V2)
+        st.markdown(
+            '<div class="sidebar-section-title">Registration Engine</div>',
+            unsafe_allow_html=True,
+        )
+        engine_choice = st.radio(
+            "Registration Engine",
+            options=[
+                "V1 — Baseline (SIFT/RIFT + RANSAC)",
+                "V2 — CHANDRAMAP Enhanced (XFeat + MAGSAC++ + CNSFM)",
+            ],
+            index=0,
+            label_visibility="collapsed",
+            key="radio_pipeline_version",
+        )
+        selected_version = "v2" if "V2" in engine_choice else "v1"
+
         st.markdown(
             '<div class="sidebar-caption">Sensor and basemap benchmark pairs from local archive.</div>',
             unsafe_allow_html=True,
@@ -434,13 +451,21 @@ def main():
                 target_crop_size=512,
             )
 
-            # Load default pipeline configuration
-            cfg_path = os.path.abspath(
-                os.path.join(
-                    os.path.dirname(__file__), "..", "configs", "default.yaml"
+            # Load pipeline configuration (v1 or v2)
+            if selected_version == "v2":
+                cfg_path = os.path.abspath(
+                    os.path.join(
+                        os.path.dirname(__file__), "..", "configs", "v2.yaml"
+                    )
                 )
-            )
+            else:
+                cfg_path = os.path.abspath(
+                    os.path.join(
+                        os.path.dirname(__file__), "..", "configs", "default.yaml"
+                    )
+                )
             config = load_config(cfg_path)
+            config["version"] = selected_version
 
             if selected_profile != "Auto-Detect (Recommended)":
                 config["profile"] = selected_profile
@@ -462,12 +487,13 @@ def main():
             t0 = time.time()
             try:
                 reg_result, eval_result = run_registration(
-                    src_data, ref_data, config
+                    src_data, ref_data, config, version=selected_version
                 )
             except Exception as exc:
                 # Handle underconstrained or degenerate matches gracefully
                 reg_result = None
                 eval_result = None
+
 
             elapsed = time.time() - t0
 
@@ -547,10 +573,30 @@ def main():
                 ch2_product_id=selected_ch2_product,
                 lroc_filename=selected_lroc_filename,
                 lroc_filepath=selected_lroc_filepath,
-                footprint_iou=pair_meta["footprint_iou"],
+                footprint_iou=(
+                    float(pair_meta["footprint_iou"])
+                    if pair_meta.get("footprint_iou") is not None
+                    else None
+                ),
+                xml_metadata=pair_meta.get("xml_metadata"),
+                source_resolution_m_px=pair_meta.get("source_resolution_m_px"),
+                reference_resolution_m_px=pair_meta.get("ref_resolution_m_px"),
+                source_timestamp=pair_meta.get("source_timestamp"),
+                ref_timestamp=pair_meta.get("ref_timestamp"),
+                footprint_overlap_fraction=pair_meta.get("footprint_overlap_fraction"),
+                footprint_iou_method=pair_meta.get("footprint_iou_method"),
             )
 
             # Store in session state
+            p_ver = getattr(eval_result, "pipeline_version", selected_version) if eval_result else selected_version
+            r_est = getattr(eval_result, "robust_estimator", "MAGSAC++" if selected_version == "v2" else "RANSAC") if eval_result else "RANSAC"
+            e_params = getattr(eval_result, "estimator_params", {}) if eval_result else {}
+            c_ver = getattr(eval_result, "crater_verification", None) if eval_result else None
+            q_state = getattr(eval_result, "quality_state", "SUCCESS") if eval_result else "FAILED"
+            combined_flags = list(pair_meta.get("quality_flags", []))
+            if eval_result and getattr(eval_result, "quality_flags", None):
+                combined_flags.extend(eval_result.quality_flags)
+
             st.session_state["last_run"] = {
                 "instrument": instrument,
                 "ch2_product_id": selected_ch2_product,
@@ -569,15 +615,28 @@ def main():
                 "rmse_meters": rmse_meters,
                 "coverage": coverage,
                 "processing_time_seconds": elapsed,
-                "footprint_iou": pair_meta["footprint_iou"],
+                "footprint_iou": pair_meta.get("footprint_iou"),
+                "footprint_overlap_fraction": pair_meta.get("footprint_overlap_fraction"),
+                "footprint_iou_method": pair_meta.get("footprint_iou_method", "unavailable"),
+                "source_resolution_m_px": pair_meta.get("source_resolution_m_px"),
+                "ref_resolution_m_px": pair_meta.get("ref_resolution_m_px"),
                 "resolution_gap": pair_meta["resolution_gap"],
                 "source_timestamp": pair_meta["source_timestamp"],
                 "ref_timestamp": pair_meta["ref_timestamp"],
                 "planetary_metadata": planetary_meta,
                 "is_night_pass": pair_meta.get("is_night_pass", False),
-                "quality_flags": pair_meta.get("quality_flags", []),
+                "quality_flags": combined_flags,
                 "selected_profile": config.get("profile", "Auto"),
                 "is_float_radiance": np.issubdtype(src_data.array.dtype, np.floating),
+                "pipeline_version": p_ver,
+                "robust_estimator": r_est,
+                "estimator_params": e_params,
+                "feature_method": getattr(eval_result, "feature_method", None) if eval_result else None,
+                "matcher_method": getattr(eval_result, "matcher_method", None) if eval_result else None,
+                "raw_matches": getattr(eval_result, "raw_matches", None) if eval_result else None,
+                "selected_matches": getattr(eval_result, "selected_matches", None) if eval_result else None,
+                "crater_verification": c_ver,
+                "quality_state": q_state,
             }
 
     # Retrieve current run data
@@ -585,15 +644,23 @@ def main():
 
     # --- TOP HEADER: CENTERED BRAND TITLE ---
     ref_header_name = "LRO WAC" if run['instrument'] == "IIRS" else "LROC NAC"
+    if run.get("pipeline_version") == "v2":
+        _matcher_tag = run.get("matcher_method") or "DescriptorMatcher"
+        engine_badge = f"V2 ENHANCED (XFeat + {_matcher_tag} + MAGSAC++ + CNSFM)"
+    else:
+        engine_badge = "V1 BASELINE (SIFT/RIFT + RANSAC)"
+    c_status = run.get("crater_verification", {}).get("status", "").upper() if run.get("crater_verification") else ""
+    c_badge = f" &bull; Crater Verification: {c_status}" if c_status else ""
     st.markdown(
         f"""
         <div class="brand-center-container">
           <div class="brand-title">ChandraMap</div>
-          <div class="brand-subtitle">SIH PS 26166 &bull; Multi-Modal Lunar Image Correspondence Engine &bull; CH-2 {run['instrument']} &rarr; {ref_header_name}</div>
+          <div class="brand-subtitle">SIH PS 26166 &bull; Multi-Modal Lunar Image Correspondence Engine &bull; CH-2 {run['instrument']} &rarr; {ref_header_name} &bull; <span style="color:#5B9CFF; font-weight:600;">[{engine_badge}{c_badge}]</span></div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
 
     # Export PDF Report
     diff_arr = np.abs(
@@ -677,12 +744,14 @@ def main():
             '<div class="warning-box warning-red">⛔ INSUFFICIENT ILLUMINATION DETECTED — Sun elevation < 0° (Night pass orbit). Quality gate rejected this pair from scientific registration.</div>'
         )
 
-    # Check Footprint IoU
-    if iou < 0.05:
+    # Check Footprint IoU / containment-aware overlap fraction
+    overlap_frac = run.get("footprint_overlap_fraction")
+    overlap_metric = overlap_frac if overlap_frac is not None else iou
+    if iou is not None and overlap_metric is not None and overlap_metric < 0.05:
         warning_banners.append(
             f'<div class="warning-box warning-red">⚠ Footprint IoU {iou:.3f} — images share almost no ground. Registration result not meaningful.</div>'
         )
-    elif 0.05 <= iou <= 0.15:
+    elif iou is not None and overlap_metric is not None and 0.05 <= overlap_metric <= 0.15:
         warning_banners.append(
             f'<div class="warning-box warning-amber">⚠ Footprint IoU {iou:.3f} — limited overlap. Treat results with caution.</div>'
         )
@@ -691,6 +760,11 @@ def main():
     if (inlier_rat < 0.25 and inlier_cnt < 40) or (inlier_cnt < 10 and inlier_cnt < 40):
         warning_banners.append(
             f'<div class="warning-box warning-amber">⚠ Low inlier ratio ({inlier_rat*100.0:.1f}%, {inlier_cnt} points) — match may be unreliable at this scale/illumination gap.</div>'
+        )
+
+    if run.get("quality_state") == "SUCCESS_WITH_CNSFM_WARNING":
+        warning_banners.append(
+            '<div class="warning-box warning-amber">⚠ CRATER STRUCTURAL MISMATCH — Heuristic crater verification detected an alternative consensus. Primary geometric inlier consensus retained with advisory warning.</div>'
         )
 
     if warning_banners:
@@ -753,7 +827,11 @@ def main():
             ch2_product_id=run.get("ch2_product_id", "Unknown"),
             lroc_filename=run.get("lroc_filename", "Unknown"),
             lroc_filepath=run.get("lroc_filepath", ""),
-            footprint_iou=run.get("footprint_iou", 1.0),
+            footprint_iou=(
+                float(run["footprint_iou"])
+                if run.get("footprint_iou") is not None
+                else None
+            ),
         )
     ch2_m = planetary_meta.get("ch2", {})
     lroc_m = planetary_meta.get("lroc", {})
@@ -771,6 +849,37 @@ def main():
                     pass
         return default
 
+    def _num(val):
+        """Return numeric value or None (never a fabricated default)."""
+        if isinstance(val, (int, float)):
+            return float(val)
+        if isinstance(val, str):
+            m = re.search(r"([-+]?[\d.]+)", val)
+            if m:
+                try:
+                    return float(m.group(1))
+                except ValueError:
+                    pass
+        return None
+
+    def _fmt(val, spec=".2f", suffix="", default="N/A"):
+        v = _num(val)
+        return default if v is None else f"{v:{spec}}{suffix}"
+
+    def _orbit_label(val):
+        if val is None or str(val).strip().lower() in ("", "unknown", "none"):
+            return "N/A"
+        return f"Orbit #{val}"
+
+    def _corner_text(corner):
+        if not corner:
+            return "N/A"
+        lat = _num(corner[0]) if len(corner) > 0 else None
+        lon = _num(corner[1]) if len(corner) > 1 else None
+        if lat is None or lon is None:
+            return "N/A"
+        return f"({lat:.2f}\u00b0, {lon:.2f}\u00b0)"
+
     with st.expander("Details", expanded=False):
         st.markdown(
             f"""
@@ -780,27 +889,27 @@ def main():
             <h4>Orbit & Spacecraft Dynamics</h4>
             <div class="details-row">
               <span class="details-label">CH-2 Platform & Orbit</span>
-              <span class="details-val">Chandrayaan-2 (Orbit #{ch2_m.get('orbit_number', 31073)})</span>
+              <span class="details-val">Chandrayaan-2 ({_orbit_label(ch2_m.get('orbit_number'))})</span>
             </div>
             <div class="details-row">
               <span class="details-label">NASA LRO Orbit</span>
-              <span class="details-val">LRO NAC (Orbit #{lroc_m.get('orbit_number', 49487)})</span>
+              <span class="details-val">LRO NAC ({_orbit_label(lroc_m.get('orbit_number'))})</span>
             </div>
             <div class="details-row">
               <span class="details-label">CH-2 Orbital Altitude</span>
-              <span class="details-val">{_sf(ch2_m.get('spacecraft_altitude_km'), 109.5):.2f} km</span>
+              <span class="details-val">{_fmt(ch2_m.get('spacecraft_altitude_km'), '.2f', ' km')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">LROC Orbital Altitude</span>
-              <span class="details-val">{_sf(lroc_m.get('spacecraft_altitude_km'), 93.69):.2f} km</span>
+              <span class="details-val">{_fmt(lroc_m.get('spacecraft_altitude_km'), '.2f', ' km')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">LROC Target Distance</span>
-              <span class="details-val">{_sf(lroc_m.get('target_center_distance_km'), 1831.19):.1f} km</span>
+              <span class="details-val">{_fmt(lroc_m.get('target_center_distance_km'), '.1f', ' km')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Sensor Pointing / Slew</span>
-              <span class="details-val">CH-2: Nadir | LRO: {_sf(lroc_m.get('slew_angle_deg'), -0.013):+.3f}&deg;</span>
+              <span class="details-val">CH-2: Nadir | LRO: {_fmt(lroc_m.get('slew_angle_deg'), '+.3f', '&deg;')}</span>
             </div>
           </div>
 
@@ -809,27 +918,27 @@ def main():
             <h4>Solar & Illumination Geometry</h4>
             <div class="details-row">
               <span class="details-label">Solar Incidence (&theta;<sub>inc</sub>)</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('solar_incidence_deg'), 39.06):.2f}&deg; | LRO: {_sf(lroc_m.get('solar_incidence_deg'), 36.94):.2f}&deg;</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('solar_incidence_deg'), '.2f', '&deg;')} | LRO: {_fmt(lroc_m.get('solar_incidence_deg'), '.2f', '&deg;')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">&Delta; Incidence Angle</span>
-              <span class="details-val">&Delta;&theta; = {_sf(cross_m.get('delta_solar_incidence_deg'), 2.12):.2f}&deg;</span>
+              <span class="details-val">&Delta;&theta; = {_fmt(cross_m.get('delta_solar_incidence_deg'), '.2f', '&deg;')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Sun Elevation Angle</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('sun_elevation_deg'), 50.94):.2f}&deg; | LRO: {90.0 - _sf(lroc_m.get('solar_incidence_deg'), 36.94):.2f}&deg;</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('sun_elevation_deg'), '.2f', '&deg;')} | LRO: {_fmt(90.0 - _num(lroc_m.get('solar_incidence_deg')), '.2f', '&deg;') if _num(lroc_m.get('solar_incidence_deg')) is not None else 'N/A'}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Solar Phase Angle</span>
-              <span class="details-val">LRO: {_sf(lroc_m.get('phase_angle_deg'), 35.78):.2f}&deg;</span>
+              <span class="details-val">LRO: {_fmt(lroc_m.get('phase_angle_deg'), '.2f', '&deg;')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Sub-Solar Azimuth</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('sun_azimuth_deg'), 69.56):.2f}&deg; | LRO: {_sf(lroc_m.get('sub_solar_azimuth_deg'), 192.78):.2f}&deg;</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('sun_azimuth_deg'), '.2f', '&deg;')} | LRO: {_fmt(lroc_m.get('sub_solar_azimuth_deg'), '.2f', '&deg;')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Illumination Parity</span>
-              <span class="details-val">{cross_m.get('solar_illumination_compatibility', 'High Compatibility')}</span>
+              <span class="details-val">{cross_m.get('solar_illumination_compatibility', 'Unavailable')}</span>
             </div>
           </div>
 
@@ -838,23 +947,23 @@ def main():
             <h4>Sensor Optics & Radiometry</h4>
             <div class="details-row">
               <span class="details-label">Ground Sampling (GSD)</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('pixel_resolution_m_px'), 5.48):.2f} m/px | LRO: {_sf(lroc_m.get('resolution_m_px'), 0.93):.2f} m/px</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('pixel_resolution_m_px'), '.2f', ' m/px')} | LRO: {_fmt(lroc_m.get('resolution_m_px'), '.2f', ' m/px')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Resolution Disparity</span>
-              <span class="details-val">{cross_m.get('resolution_disparity_ratio', run['resolution_gap'])}</span>
+              <span class="details-val">{cross_m.get('resolution_disparity_ratio', run.get('resolution_gap', 'Unavailable'))}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Optical Focal Length</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('focal_length_mm'), 140.0):.1f} mm | LRO: 700.0 mm</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('focal_length_mm'), '.1f', ' mm')} | LRO: 700.0 mm (nominal)</span>
             </div>
             <div class="details-row">
               <span class="details-label">Exposure Duration</span>
-              <span class="details-val">CH-2: {_sf(ch2_m.get('line_exposure_duration_ms'), 3.24):.2f} ms | LRO: {_sf(lroc_m.get('line_exposure_duration_ms'), 0.59):.4f} ms</span>
+              <span class="details-val">CH-2: {_fmt(ch2_m.get('line_exposure_duration_ms'), '.2f', ' ms')} | LRO: {_fmt(lroc_m.get('line_exposure_duration_ms'), '.4f', ' ms')}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Detector Temperature</span>
-              <span class="details-val">LRO FPA: +{_sf(lroc_m.get('temperature_fpa_c'), 21.36):.1f}&deg;C (SCS: {_sf(lroc_m.get('temperature_scs_c'), 6.19):.1f}&deg;C)</span>
+              <span class="details-val">{('LRO FPA: ' + _fmt(lroc_m.get('temperature_fpa_c'), '+.1f', '&deg;C') + ' (SCS: ' + _fmt(lroc_m.get('temperature_scs_c'), '.1f', '&deg;C') + ')') if lroc_m.get('temperature_fpa_c') is not None or lroc_m.get('temperature_scs_c') is not None else 'N/A'}</span>
             </div>
             <div class="details-row">
               <span class="details-label">PDS Calibration Standard</span>
@@ -867,27 +976,27 @@ def main():
             <h4>Geographic Footprint & Bounds</h4>
             <div class="details-row">
               <span class="details-label">Cartographic Projection</span>
-              <span class="details-val">{ch2_m.get('projection', 'Selenographic')}</span>
+              <span class="details-val">{ch2_m.get('projection') or 'N/A'}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Footprint Overlap (IoU)</span>
-              <span class="details-val">{run['footprint_iou']:.3f}</span>
+              <span class="details-val">{f"{run['footprint_iou']:.3f}" if run.get('footprint_iou') is not None else "N/A"}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Scene Center (Lat, Lon)</span>
-              <span class="details-val">({_sf(ch2_m.get('center_latitude_deg'), -11.915):.3f}&deg;, {_sf(ch2_m.get('center_longitude_deg'), 142.077):.3f}&deg;)</span>
+              <span class="details-val">{('(' + _fmt(ch2_m.get('center_latitude_deg'), '.3f', '&deg;') + ', ' + _fmt(ch2_m.get('center_longitude_deg'), '.3f', '&deg;') + ')') if _num(ch2_m.get('center_latitude_deg')) is not None and _num(ch2_m.get('center_longitude_deg')) is not None else 'N/A'}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Upper-Left Corner</span>
-              <span class="details-val">({_sf(ch2_m.get('corner_ul_lat_lon', (-3.65, 142.70))[0], -3.65):.2f}&deg;, {_sf(ch2_m.get('corner_ul_lat_lon', (-3.65, 142.70))[1], 142.70):.2f}&deg;)</span>
+              <span class="details-val">{_corner_text(ch2_m.get('corner_ul_lat_lon'))}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Lower-Right Corner</span>
-              <span class="details-val">({_sf(ch2_m.get('corner_lr_lat_lon', (-27.73, 140.91))[0], -27.73):.2f}&deg;, {_sf(ch2_m.get('corner_lr_lat_lon', (-27.73, 140.91))[1], 140.91):.2f}&deg;)</span>
+              <span class="details-val">{_corner_text(ch2_m.get('corner_lr_lat_lon'))}</span>
             </div>
             <div class="details-row">
               <span class="details-label">Target Region</span>
-              <span class="details-val">{ch2_m.get('target_region', 'Lunar Surface')}</span>
+              <span class="details-val">{ch2_m.get('target_region') or 'N/A'}</span>
             </div>
           </div>
 

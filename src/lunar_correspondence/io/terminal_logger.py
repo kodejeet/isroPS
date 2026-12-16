@@ -115,6 +115,9 @@ class TerminalLogger:
         ref_inst: str,
         src_gsd: float | None = None,
         ref_gsd: float | None = None,
+        src_gsd_provenance: str = "default",
+        ref_gsd_provenance: str = "default",
+        model_policy: str | None = None,
         sun_elevation: float | None = None,
         sun_azimuth: float | None = None,
         solar_incidence: float | None = None,
@@ -122,22 +125,28 @@ class TerminalLogger:
         scale_strategy: str | None = None,
     ) -> None:
         self.stage("metadata/profile")
+        self.info("Source Instrument", src_inst)
+        self.info("Reference Instrument", ref_inst)
         self.info("Sensor Profile", profile_name)
         ratio_str = ""
         ratio = 1.0
         if src_gsd and ref_gsd:
             ratio = max(src_gsd, ref_gsd) / max(1e-4, min(src_gsd, ref_gsd))
             ratio_str = f" (disparity={ratio:.1f}x)"
-        self.info(
-            "Spatial GSD",
-            f"source={src_gsd or 'N/A'} m/px, ref={ref_gsd or 'N/A'} m/px{ratio_str}",
-        )
+        src_str = f"{src_gsd:.2f} m/px [{src_gsd_provenance}]" if src_gsd is not None else f"N/A [{src_gsd_provenance}]"
+        ref_str = f"{ref_gsd:.2f} m/px [{ref_gsd_provenance}]" if ref_gsd is not None else f"N/A [{ref_gsd_provenance}]"
+        self.info("Source GSD", src_str)
+        self.info("Reference GSD", ref_str)
+        if ratio > 1.0:
+            self.info("Spatial Disparity", f"{ratio:.1f}x")
+        if model_policy:
+            self.info("Model Policy", model_policy)
         if scale_strategy:
             self.info("Scale Strategy", scale_strategy)
         elif src_gsd and ref_gsd and ratio >= 1.5:
             self.info(
                 "Scale Strategy",
-                f"SIFT multi-octave DoG pyramid (disparity {ratio:.1f}x bridged across octaves 2-3)",
+                f"Multi-scale bridge (disparity {ratio:.1f}x preserved in native coordinates)",
             )
 
         if sun_elevation is not None or solar_incidence is not None:
@@ -336,6 +345,12 @@ class TerminalLogger:
         if status.upper() in ["SUCCESS", "OK"]:
             tag = self._c(TerminalColors.BOLD_GREEN, "[RESULT] SUCCESS (in-sample consensus):")
             msg = self._c(TerminalColors.WHITE, f" {summary}")
+        elif "SUCCESS_WITH_CNSFM_WARNING" in status.upper():
+            tag = self._c(TerminalColors.BOLD_YELLOW, "[RESULT] SUCCESS_WITH_CNSFM_WARNING (in-sample consensus, crater structural warning):")
+            msg = self._c(TerminalColors.YELLOW, f" {summary}")
+        elif "WARNING" in status.upper():
+            tag = self._c(TerminalColors.BOLD_YELLOW, f"[RESULT] {status.upper()} (in-sample consensus):")
+            msg = self._c(TerminalColors.YELLOW, f" {summary}")
         else:
             tag = self._c(TerminalColors.BOLD_RED, f"[RESULT] {status.upper()}:")
             msg = self._c(TerminalColors.RED, f" {summary}")

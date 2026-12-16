@@ -160,6 +160,26 @@ def generate_json_export(run_data: dict[str, Any]) -> str:
     inlier_mask = tiepoints.get("inlier_mask", [])
 
     # Retrieve or build planetary metadata
+    prov_in = run_data.get("dataset_provenance", {}) or {}
+    iou_raw = run_data.get("footprint_iou")
+    if iou_raw is None:
+        iou_raw = prov_in.get("footprint_iou")
+    iou_val = float(iou_raw) if iou_raw is not None else None
+    overlap_fraction = run_data.get("footprint_overlap_fraction")
+    if overlap_fraction is None:
+        overlap_fraction = prov_in.get("footprint_overlap_fraction")
+    iou_method = run_data.get(
+        "footprint_iou_method", prov_in.get("footprint_iou_method", "unavailable")
+    )
+    source_ts_val = run_data.get("source_timestamp") or prov_in.get(
+        "ch2_acquisition_time", "Unknown"
+    )
+    ref_ts_val = run_data.get("ref_timestamp") or prov_in.get(
+        "lroc_acquisition_time", "Unknown"
+    )
+    res_gap_val = run_data.get("resolution_gap") or prov_in.get(
+        "resolution_ratio", "Unavailable"
+    )
     planetary_meta = run_data.get("planetary_metadata")
     if not planetary_meta:
         planetary_meta = get_combined_planetary_metadata(
@@ -167,12 +187,27 @@ def generate_json_export(run_data: dict[str, Any]) -> str:
             ch2_product_id=run_data.get("ch2_product_id", "Unknown"),
             lroc_filename=run_data.get("lroc_filename", "Unknown"),
             lroc_filepath=run_data.get("lroc_filepath", ""),
-            footprint_iou=float(run_data.get("footprint_iou", 1.0)),
+            footprint_iou=iou_val,
+            source_resolution_m_px=run_data.get("source_resolution_m_px"),
+            reference_resolution_m_px=run_data.get("ref_resolution_m_px"),
+            source_timestamp=run_data.get("source_timestamp"),
+            ref_timestamp=run_data.get("ref_timestamp"),
+            footprint_overlap_fraction=(
+                float(overlap_fraction) if overlap_fraction is not None else None
+            ),
+            footprint_iou_method=iou_method,
         )
 
     clean_dict = {
         "problem_statement": "SIH 2026 PS 26166 (ISRO / Department of Space)",
         "task": "Multi-modal Lunar Surface Image Correspondence & Registration",
+        "pipeline_version": run_data.get("pipeline_version", "v1"),
+        "robust_estimator": run_data.get("robust_estimator", "RANSAC"),
+        "estimator_params": run_data.get("estimator_params", {}),
+        "feature_method": run_data.get("feature_method"),
+        "matcher_method": run_data.get("matcher_method"),
+        "quality_state": run_data.get("quality_state", "SUCCESS"),
+        "crater_verification": run_data.get("crater_verification"),
         "export_timestamp_utc": time.strftime(
             "%Y-%m-%d %H:%M:%S UTC", time.gmtime()
         ),
@@ -187,16 +222,18 @@ def generate_json_export(run_data: dict[str, Any]) -> str:
             "instrument": run_data.get("instrument", "TMC-2"),
             "ch2_product_id": run_data.get("ch2_product_id", "Unknown"),
             "lroc_reference": run_data.get("lroc_filename", "Unknown"),
-            "ch2_acquisition_time": run_data.get(
-                "source_timestamp", "2026-08-13 UTC"
+            "ch2_acquisition_time": source_ts_val,
+            "lroc_acquisition_time": ref_ts_val,
+            "footprint_iou": round(iou_val, 4) if iou_val is not None else None,
+            "footprint_overlap_fraction": (
+                round(float(overlap_fraction), 4)
+                if overlap_fraction is not None
+                else None
             ),
-            "lroc_acquisition_time": run_data.get(
-                "ref_timestamp", "2020-06-21 UTC"
-            ),
-            "footprint_iou": round(float(run_data.get("footprint_iou", 0.0)), 4),
-            "resolution_ratio": run_data.get(
-                "resolution_gap", "5.48 m/px vs 0.93 m/px"
-            ),
+            "footprint_iou_method": iou_method,
+            "resolution_ratio": res_gap_val,
+            "source_resolution_m_px": run_data.get("source_resolution_m_px"),
+            "reference_resolution_m_px": run_data.get("ref_resolution_m_px"),
         },
         "registration_metrics": {
             "inlier_matches": int(run_data.get("inlier_matches", 0)),
@@ -213,6 +250,7 @@ def generate_json_export(run_data: dict[str, Any]) -> str:
             ),
         },
         "homography_matrix_3x3": H_list,
+
         "geometric_decomposition": {
             "shift_x_pixels": round(float(decomp.get("shift_x", 0.0)), 3),
             "shift_y_pixels": round(float(decomp.get("shift_y", 0.0)), 3),
@@ -276,12 +314,15 @@ def generate_csv_export(run_data: dict[str, Any]) -> str:
 
     output.write("# ChandraMap Registration Export (SIH 2026 PS 26166)\n")
     output.write(f"# Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n")
+    output.write(f"# Pipeline Version: {run_data.get('pipeline_version', 'v1')}\n")
+    output.write(f"# Robust Estimator: {run_data.get('robust_estimator', 'RANSAC')}\n")
     output.write(f"# Instrument: {instrument}\n")
     output.write(f"# Source Product: {ch2_prod}\n")
     output.write(f"# Reference: {lroc_ref}\n")
     output.write(f"# Inliers: {inliers} / {total}\n")
     output.write(f"# Reprojection RMSE (px): {float(rmse):.4f}\n")
     output.write(f"# Spatial Coverage (%): {float(cov):.2f}\n")
+
 
     H = run_data.get("homography")
     H_arr = np.asarray(H, dtype=np.float64) if H is not None else None
@@ -370,27 +411,39 @@ def generate_xml_export(run_data: dict[str, Any]) -> str:
         or run_data.get("registration_metrics", {}).get("runtime_seconds", 0.0)
     )
 
-    root = ET.Element("chandramap_registration", version="1.0")
+    root = ET.Element("chandramap_registration", version="2.0")
 
     meta_el = ET.SubElement(root, "mission")
     ET.SubElement(meta_el, "problem_statement").text = "SIH 2026 PS 26166"
     ET.SubElement(meta_el, "organization").text = "ISRO / Department of Space"
+    ET.SubElement(meta_el, "pipeline_version").text = str(run_data.get("pipeline_version", "v1"))
+    ET.SubElement(meta_el, "robust_estimator").text = str(run_data.get("robust_estimator", "RANSAC"))
+    ET.SubElement(meta_el, "quality_state").text = str(run_data.get("quality_state", "SUCCESS"))
     ET.SubElement(meta_el, "export_timestamp_utc").text = time.strftime(
         "%Y-%m-%d %H:%M:%S UTC", time.gmtime()
     )
+
 
     prov_el = ET.SubElement(root, "dataset_provenance")
     ET.SubElement(prov_el, "instrument").text = str(instrument)
     ET.SubElement(prov_el, "ch2_product_id").text = str(ch2_prod)
     ET.SubElement(prov_el, "reference_product").text = str(lroc_ref)
     ET.SubElement(prov_el, "source_timestamp").text = str(
-        run_data.get("source_timestamp", "2026-08-13 UTC")
+        run_data.get("source_timestamp") or "Unknown"
     )
     ET.SubElement(prov_el, "reference_timestamp").text = str(
-        run_data.get("ref_timestamp", "2020-06-21 UTC")
+        run_data.get("ref_timestamp") or "Unknown"
     )
+    _iou = run_data.get("footprint_iou")
     ET.SubElement(prov_el, "footprint_iou").text = (
-        f"{float(run_data.get('footprint_iou', 0.0)):.4f}"
+        f"{float(_iou):.4f}" if _iou is not None else "unavailable"
+    )
+    if run_data.get("footprint_overlap_fraction") is not None:
+        ET.SubElement(prov_el, "footprint_overlap_fraction").text = (
+            f"{float(run_data['footprint_overlap_fraction']):.4f}"
+        )
+    ET.SubElement(prov_el, "footprint_iou_method").text = str(
+        run_data.get("footprint_iou_method") or "unavailable"
     )
 
     metrics_el = ET.SubElement(root, "registration_metrics")
@@ -458,10 +511,13 @@ def generate_pdf_report(
     instrument = run_data.get("instrument") or run_data.get("dataset_provenance", {}).get("instrument", "TMC-2")
     ch2_product_id = run_data.get("ch2_product_id") or run_data.get("dataset_provenance", {}).get("ch2_product_id", "Unknown")
     lroc_filename = run_data.get("lroc_filename") or run_data.get("dataset_provenance", {}).get("lroc_reference", "Unknown")
-    source_ts = run_data.get("source_timestamp") or run_data.get("dataset_provenance", {}).get("ch2_acquisition_time", "2026-08-13 UTC")
-    ref_ts = run_data.get("ref_timestamp") or run_data.get("dataset_provenance", {}).get("lroc_acquisition_time", "2020-06-21 UTC")
-    iou_val = float(run_data.get("footprint_iou") or run_data.get("dataset_provenance", {}).get("footprint_iou", 0.0))
-    res_gap = run_data.get("resolution_gap") or run_data.get("dataset_provenance", {}).get("resolution_ratio", "5.48 m/px vs 0.93 m/px")
+    source_ts = run_data.get("source_timestamp") or run_data.get("dataset_provenance", {}).get("ch2_acquisition_time", "Unknown")
+    ref_ts = run_data.get("ref_timestamp") or run_data.get("dataset_provenance", {}).get("lroc_acquisition_time", "Unknown")
+    _iou_raw = run_data.get("footprint_iou")
+    if _iou_raw is None:
+        _iou_raw = run_data.get("dataset_provenance", {}).get("footprint_iou")
+    iou_val = float(_iou_raw) if _iou_raw is not None else None
+    res_gap = run_data.get("resolution_gap") or run_data.get("dataset_provenance", {}).get("resolution_ratio", "Unavailable")
     inlier_cnt = int(run_data.get("inlier_matches") or run_data.get("registration_metrics", {}).get("inlier_matches", 0))
     total_cnt = int(run_data.get("total_matches") or run_data.get("registration_metrics", {}).get("total_matches", 0))
     inlier_rat = float(run_data.get("inlier_ratio") or run_data.get("registration_metrics", {}).get("inlier_ratio", 0.0))
@@ -485,6 +541,12 @@ def generate_pdf_report(
             lroc_filename=lroc_filename,
             lroc_filepath=run_data.get("lroc_filepath", ""),
             footprint_iou=iou_val,
+            source_resolution_m_px=run_data.get("source_resolution_m_px"),
+            reference_resolution_m_px=run_data.get("ref_resolution_m_px"),
+            source_timestamp=run_data.get("source_timestamp"),
+            ref_timestamp=run_data.get("ref_timestamp"),
+            footprint_overlap_fraction=run_data.get("footprint_overlap_fraction"),
+            footprint_iou_method=run_data.get("footprint_iou_method"),
         )
 
     ch2_meta = planetary_meta.get("ch2", {})
@@ -545,14 +607,18 @@ def generate_pdf_report(
         # Section 2: Mission & Dataset Provenance
         ax1.text(0.08, 0.770, "MISSION & DATASET PROVENANCE", fontsize=11, fontweight="bold", color="#111827")
 
-        iou_tag = " [High Overlap]" if iou_val > 0.15 else " [Limited Overlap]"
+        if iou_val is None:
+            iou_display = "N/A"
+        else:
+            iou_tag = " [High Overlap]" if iou_val > 0.15 else " [Limited Overlap]"
+            iou_display = f"{iou_val:.3f}{iou_tag}"
         provenance_rows = [
             ("CH-2 Spacecraft & Sensor", f"Chandrayaan-2 Orbiter — {instrument} ({ch2_meta.get('optical_band', 'Panchromatic')})"),
             ("CH-2 Product ID", ch2_product_id),
             ("NASA LROC Reference File", lroc_filename),
             ("CH-2 Acquisition Timestamp", source_ts),
             ("LROC Acquisition Timestamp", ref_ts),
-            ("Footprint Overlap (IoU)", f"{iou_val:.3f}{iou_tag}"),
+            ("Footprint Overlap (IoU)", iou_display),
             ("Ground Resolution Disparity", res_gap),
             ("Archive Data Quality", f"ISRO Level-2 ISSDC Archive / NASA PDS3 CDR (Quality: {lroc_meta.get('data_quality', '0 (Nominal)')})"),
         ]
@@ -895,8 +961,8 @@ def generate_pdf_report(
         # PAGE 4: Deep Planetary Science & Mission Telemetry Comparison
         # =============================================================
 
-        def _sf(val: Any, default: float = 0.0) -> float:
-            """Safely convert a metadata value to float, falling back to default."""
+        def _sf(val: Any, default: float | None = None) -> float | None:
+            """Safely convert a metadata value to float, or None when absent."""
             if isinstance(val, (int, float)):
                 return float(val)
             if isinstance(val, str):
@@ -907,6 +973,22 @@ def generate_pdf_report(
                     except ValueError:
                         pass
             return default
+
+        def _fmt(val: Any, spec: str = ".2f", suffix: str = "") -> str:
+            v = _sf(val, None)
+            return "N/A" if v is None else f"{v:{spec}}{suffix}"
+
+        def _orbit(val: Any) -> str:
+            if val is None or str(val).strip().lower() in ("", "unknown", "none"):
+                return "N/A"
+            return f"Orbit #{val}"
+
+        def _pair_fmt(lat: Any, lon: Any, spec: str = ".2f", suffix: str = "°") -> str:
+            la = _sf(lat, None)
+            lo = _sf(lon, None)
+            if la is None or lo is None:
+                return "N/A"
+            return f"({la:{spec}}{suffix}, {lo:{spec}}{suffix})"
 
         fig4 = plt.figure(figsize=(8.5, 11), facecolor="#FFFFFF")
         ax4 = fig4.add_axes([0, 0, 1, 1])
@@ -956,51 +1038,57 @@ def generate_pdf_report(
         # 1. Orbit & Spacecraft Dynamics
         orbit_rows = [
             ("Spacecraft Platform", "Chandrayaan-2 Orbiter (ISRO)", "Lunar Reconnaissance Orbiter (NASA)"),
-            ("Mission Operational Phase", str(ch2_meta.get("mission_phase", "Lunar Science Orbit")), str(lroc_meta.get("mission_phase", "Extended Science Mission"))),
-            ("Orbit Revolution Index", f"Orbit #{ch2_meta.get('orbit_number', 31073)}", f"Orbit #{lroc_meta.get('orbit_number', 49487)}"),
-            ("Orbital Altitude (km)", f"{_sf(ch2_meta.get('spacecraft_altitude_km'), 109.5):.2f} km", f"{_sf(lroc_meta.get('spacecraft_altitude_km'), 93.69):.2f} km"),
-            ("Target Center Distance", "~1,847 km", f"{_sf(lroc_meta.get('target_center_distance_km'), 1831.19):.1f} km"),
-            ("Sensor Pointing & Slew", "0.000° (Nadir Pointing)", f"{_sf(lroc_meta.get('slew_angle_deg'), -0.013):+.3f}° Off-Nadir"),
+            ("Mission Operational Phase", str(ch2_meta.get("mission_phase") or "N/A"), str(lroc_meta.get("mission_phase") or "N/A")),
+            ("Orbit Revolution Index", _orbit(ch2_meta.get("orbit_number")), _orbit(lroc_meta.get("orbit_number"))),
+            ("Orbital Altitude (km)", _fmt(ch2_meta.get("spacecraft_altitude_km"), ".2f", " km"), _fmt(lroc_meta.get("spacecraft_altitude_km"), ".2f", " km")),
+            ("Target Center Distance", _fmt(ch2_meta.get("target_center_distance_km"), ".1f", " km"), _fmt(lroc_meta.get("target_center_distance_km"), ".1f", " km")),
+            ("Sensor Pointing & Slew", _fmt(ch2_meta.get("roll_deg"), "+.3f", "°") if ch2_meta.get("roll_deg") is not None else "N/A", _fmt(lroc_meta.get("slew_angle_deg"), "+.3f", "°")),
         ]
         p4_y = render_comparison_table("1. ORBIT & SPACECRAFT DYNAMICS", "#E05626", orbit_rows, p4_y)
 
         # 2. Solar & Illumination Geometry
+        _delta_inc = cross_sensor.get("delta_solar_incidence_deg")
+        _lroc_inc = _sf(lroc_meta.get("solar_incidence_deg"), None)
         solar_rows = [
-            ("Solar Incidence Angle (θ_inc)", f"{_sf(ch2_meta.get('solar_incidence_deg'), 39.06):.2f}°", f"{_sf(lroc_meta.get('solar_incidence_deg'), 36.94):.2f}° (Δ = {cross_sensor.get('delta_solar_incidence_deg', 2.12)}°)"),
-            ("Solar Elevation Angle", f"{_sf(ch2_meta.get('sun_elevation_deg'), 50.94):.2f}°", f"{90.0 - _sf(lroc_meta.get('solar_incidence_deg'), 36.94):.2f}°"),
-            ("Solar Phase Angle", "~35.80°", f"{_sf(lroc_meta.get('phase_angle_deg'), 35.78):.2f}°"),
-            ("Sub-Solar Azimuth Angle", f"{_sf(ch2_meta.get('sun_azimuth_deg'), 69.56):.2f}°", f"{_sf(lroc_meta.get('sub_solar_azimuth_deg'), 192.78):.2f}°"),
-            ("Local Illumination Compatibility", "High Illumination Parity", str(cross_sensor.get("solar_illumination_compatibility", "Matching Shadows"))),
+            ("Solar Incidence Angle (θ_inc)", _fmt(ch2_meta.get("solar_incidence_deg"), ".2f", "°"), _fmt(lroc_meta.get("solar_incidence_deg"), ".2f", "°") + (f" (Δ = {_delta_inc}°)" if _delta_inc is not None else "")),
+            ("Solar Elevation Angle", _fmt(ch2_meta.get("sun_elevation_deg"), ".2f", "°"), _fmt(90.0 - _lroc_inc if _lroc_inc is not None else None, ".2f", "°")),
+            ("Solar Phase Angle", _fmt(ch2_meta.get("phase_angle_deg"), ".2f", "°"), _fmt(lroc_meta.get("phase_angle_deg"), ".2f", "°")),
+            ("Sub-Solar Azimuth Angle", _fmt(ch2_meta.get("sun_azimuth_deg"), ".2f", "°"), _fmt(lroc_meta.get("sub_solar_azimuth_deg"), ".2f", "°")),
+            ("Local Illumination Compatibility", str(cross_sensor.get("solar_illumination_compatibility") or "Unavailable"), str(cross_sensor.get("solar_illumination_compatibility") or "Unavailable")),
         ]
         p4_y = render_comparison_table("2. SOLAR & ILLUMINATION GEOMETRY", "#D97706", solar_rows, p4_y)
 
         # 3. Sensor Optics & Radiometry
+        _lroc_temp = lroc_meta.get("temperature_fpa_c")
+        _lroc_scs = lroc_meta.get("temperature_scs_c")
+        _lroc_temp_txt = (
+            f"{_fmt(_lroc_temp, '+.1f', '°C')} (SCS: {_fmt(_lroc_scs, '.1f', '°C')})"
+            if _lroc_temp is not None or _lroc_scs is not None
+            else "N/A"
+        )
         optics_rows = [
-            ("Ground Sampling Distance (GSD)", f"{_sf(ch2_meta.get('pixel_resolution_m_px'), 5.48):.2f} m/px", f"{_sf(lroc_meta.get('resolution_m_px'), 0.93):.2f} m/px ({cross_sensor.get('resolution_disparity_ratio', '5.9x')[:14]})"),
-            ("Optical Focal Length", f"{_sf(ch2_meta.get('focal_length_mm'), 140.0):.1f} mm", "700.0 mm (Ritchey-Chrétien)"),
-            ("Line Exposure Duration", f"{_sf(ch2_meta.get('line_exposure_duration_ms'), 3.24):.2f} ms", f"{_sf(lroc_meta.get('line_exposure_duration_ms'), 0.59):.4f} ms"),
-            ("Optical Spectral Band", str(ch2_meta.get("optical_band", "Visible (500–800 nm)")), "Visible Panchromatic (400–750 nm)"),
-            ("Focal Plane Detector Temp", "Nominal Controlled", f"+{_sf(lroc_meta.get('temperature_fpa_c'), 21.36):.1f}°C (SCS: {_sf(lroc_meta.get('temperature_scs_c'), 6.19):.1f}°C)"),
+            ("Ground Sampling Distance (GSD)", _fmt(ch2_meta.get("pixel_resolution_m_px"), ".2f", " m/px"), _fmt(lroc_meta.get("resolution_m_px"), ".2f", " m/px") + (f" ({str(cross_sensor.get('resolution_disparity_ratio'))[:14]})" if cross_sensor.get("resolution_disparity_ratio") not in (None, "unavailable") else "")),
+            ("Optical Focal Length", _fmt(ch2_meta.get("focal_length_mm"), ".1f", " mm"), _fmt(lroc_meta.get("focal_length_mm"), ".1f", " mm")),
+            ("Line Exposure Duration", _fmt(ch2_meta.get("line_exposure_duration_ms"), ".2f", " ms"), _fmt(lroc_meta.get("line_exposure_duration_ms"), ".4f", " ms")),
+            ("Optical Spectral Band", str(ch2_meta.get("optical_band") or "N/A"), str(lroc_meta.get("optical_band") or "Visible Panchromatic (400–750 nm)")),
+            ("Focal Plane Detector Temp", _fmt(ch2_meta.get("detector_temp_k"), ".1f", " K") if ch2_meta.get("detector_temp_k") is not None else "N/A", _lroc_temp_txt),
             ("PDS Calibration Level", "ISRO ISSDC Calibrated Level-2", "NASA PDS3 CDR Radiance"),
         ]
         p4_y = render_comparison_table("3. SENSOR OPTICS & RADIOMETRIC TELEMETRY", "#2563EB", optics_rows, p4_y)
 
         # 4. Geographic Footprint & Spatial Coordinates
-        ch2_c_lat = _sf(ch2_meta.get("center_latitude_deg"), -11.915)
-        ch2_c_lon = _sf(ch2_meta.get("center_longitude_deg"), 142.077)
-        lroc_c_lat = _sf(lroc_meta.get("center_latitude_deg"), -12.36)
-        lroc_c_lon = _sf(lroc_meta.get("center_longitude_deg"), 142.13)
-        ch2_ul = ch2_meta.get("corner_ul_lat_lon", (-3.65, 142.70))
-        lroc_ul = lroc_meta.get("corner_ul_lat_lon", (-11.56, 142.15))
-        ch2_lr = ch2_meta.get("corner_lr_lat_lon", (-27.73, 140.91))
-        lroc_lr = lroc_meta.get("corner_lr_lat_lon", (-13.16, 142.10))
-
+        def _corner_pair(c: Any) -> str:
+            if not c or len(c) < 2:
+                return "N/A"
+            return _pair_fmt(c[0], c[1], ".2f")
+        _lroc_center = _pair_fmt(lroc_meta.get("center_latitude_deg"), lroc_meta.get("center_longitude_deg"), ".3f")
+        _ch2_center = _pair_fmt(ch2_meta.get("center_latitude_deg"), ch2_meta.get("center_longitude_deg"), ".3f")
         geo_rows = [
-            ("Map Cartographic Projection", str(ch2_meta.get("projection", "Selenographic")), "Equirectangular / Polar Stereographic"),
-            ("Scene Center Lat / Lon", f"({ch2_c_lat:.3f}°, {ch2_c_lon:.3f}°)", f"({lroc_c_lat:.3f}°, {lroc_c_lon:.3f}°)"),
-            ("Upper-Left Corner Lat / Lon", f"({_sf(ch2_ul[0], -3.65):.2f}°, {_sf(ch2_ul[1], 142.70):.2f}°)", f"({_sf(lroc_ul[0], -11.56):.2f}°, {_sf(lroc_ul[1], 142.15):.2f}°)"),
-            ("Lower-Right Corner Lat / Lon", f"({_sf(ch2_lr[0], -27.73):.2f}°, {_sf(ch2_lr[1], 140.91):.2f}°)", f"({_sf(lroc_lr[0], -13.16):.2f}°, {_sf(lroc_lr[1], 142.10):.2f}°)"),
-            ("Target Geological Region", str(ch2_meta.get("target_region", "Lunar Surface")), "Equatorial Mare / South Pole Highlands"),
+            ("Map Cartographic Projection", str(ch2_meta.get("projection") or "N/A"), str(lroc_meta.get("projection") or "N/A")),
+            ("Scene Center Lat / Lon", _ch2_center, _lroc_center),
+            ("Upper-Left Corner Lat / Lon", _corner_pair(ch2_meta.get("corner_ul_lat_lon")), _corner_pair(lroc_meta.get("corner_ul_lat_lon"))),
+            ("Lower-Right Corner Lat / Lon", _corner_pair(ch2_meta.get("corner_lr_lat_lon")), _corner_pair(lroc_meta.get("corner_lr_lat_lon"))),
+            ("Target Geological Region", str(ch2_meta.get("target_region") or "N/A"), str(lroc_meta.get("target_region") or "N/A")),
             ("Data Archive Repository", "ISRO ISSDC (pradan.issdc.gov.in)", "NASA PDS Planetary Geosciences Node"),
         ]
         p4_y = render_comparison_table("4. GEOGRAPHIC FOOTPRINT & BOUNDING COORDINATES", "#4F46E5", geo_rows, p4_y)

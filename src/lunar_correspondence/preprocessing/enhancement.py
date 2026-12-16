@@ -14,11 +14,11 @@ from lunar_correspondence.preprocessing.normalization import to_grayscale
 def apply_clahe(
     array: np.ndarray, clip_limit: float = 2.0, tile_grid_size: tuple = (8, 8)
 ) -> np.ndarray:
-    """Apply Contrast Limited Adaptive Histogram Equalization (CLAHE) to single-channel or RGB image.
+    """Apply Contrast Limited Adaptive Histogram Equalization (CLAHE).
 
-    Gloss:
-    - CLAHE: Contrast Limited Adaptive Histogram Equalization - divides the image into small contextual
-      tiles and equalizes histograms locally to improve visibility in dark crater shadows.
+    Preserves the input dimensionality/channel count: a 2-D image returns 2-D,
+    and an (H, W, C) image returns (H, W, C) with each channel enhanced in
+    its normalized 8-bit representation.
 
     Args:
         array: Input image array (H, W, C) or (H, W).
@@ -28,10 +28,17 @@ def apply_clahe(
     Returns:
         Enhanced image array of same dimensions.
     """
-    gray = to_grayscale(array)
     clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_grid_size)
-    enhanced = clahe.apply(gray)
+
+    if array.ndim == 2:
+        gray = to_grayscale(array)
+        return clahe.apply(gray)
 
     if array.ndim == 3:
-        return np.expand_dims(enhanced, axis=-1)
-    return enhanced
+        channels = []
+        for c in range(array.shape[2]):
+            gray = to_grayscale(array[:, :, c])
+            channels.append(clahe.apply(gray))
+        return np.stack(channels, axis=-1)
+
+    raise ValueError(f"Unsupported array dimensions: {array.ndim}")

@@ -34,6 +34,8 @@ class ImageMetadata:
     )
     projection: str | None = None
     source_path: str = ""
+    resolution_provenance: str = "default"
+    nodata: float | None = None
 
 
 @dataclass
@@ -48,6 +50,7 @@ class ImageData:
     array: np.ndarray  # shape (H, W, C), C >= 1
     path: str
     metadata: ImageMetadata
+    valid_mask: np.ndarray | None = None  # optional (H, W) boolean mask of valid pixels
 
     @property
     def height(self) -> int:
@@ -88,6 +91,8 @@ class MatchSet:
     inlier_mask: np.ndarray | None = (
         None  # (N,) boolean array (True for RANSAC inliers)
     )
+    raw_matches: int = 0
+    selected_matches: int = 0
 
 
 @dataclass
@@ -98,6 +103,11 @@ class GeometricModel:
     model_type: str  # "homography" or "affine"
     inlier_mask: np.ndarray  # boolean mask of inliers used
     reprojection_errors: np.ndarray  # (N,) reprojection error per point pair in pixels
+    estimator_name: str = "RANSAC"  # "RANSAC" or "MAGSAC++"
+    estimator_params: dict | None = None  # threshold, confidence, iters
+    requested_model: str = "homography"
+    selected_model: str = "homography"
+    fallback_reason: str | None = None
 
 
 @dataclass
@@ -107,6 +117,8 @@ class RegistrationResult:
     registered_image: np.ndarray
     geometric_model: GeometricModel
     match_set: MatchSet
+    pipeline_version: str = "v1"  # "v1" or "v2"
+    metadata: dict | None = None
 
 
 @dataclass
@@ -136,4 +148,23 @@ class EvaluationResult:
     median_error_meters: float | None = None
     p90_error_pixels: float | None = None
     p90_error_meters: float | None = None
+    pipeline_version: str = "v1"
+    robust_estimator: str = "RANSAC"
+    estimator_params: dict | None = None
+    quality_state: str = "SUCCESS"  # SUCCESS, WEAK_CONSENSUS, INSUFFICIENT_COVERAGE, GEOMETRY_FAILURE, MODEL_UNAVAILABLE, etc.
+    crater_verification: dict | None = None
+    stage_timings: dict | None = None
+    quality_flags: list | None = None
+    feature_method: str | None = None
+    matcher_method: str | None = None
+    scale_strategy: str | None = None
+    raw_matches: int = 0
+    selected_matches: int = 0
+    requested_model: str | None = None
+    selected_model: str | None = None
+    fallback_reason: str | None = None
+    source_gsd_m: float | None = None
+    source_gsd_provenance: str | None = None
+    reference_gsd_provenance: str | None = None
+
 

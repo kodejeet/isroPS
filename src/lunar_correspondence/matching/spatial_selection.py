@@ -94,10 +94,12 @@ def select_spatial_matches(
         if match_set.inlier_mask is not None
         else None
     )
-
+    raw_cnt = match_set.raw_matches if getattr(match_set, "raw_matches", 0) > 0 else n_matches
     return MatchSet(
         source_points=sel_src.astype(np.float32),
         reference_points=sel_ref.astype(np.float32),
         confidence=sel_conf.astype(np.float32) if sel_conf is not None else None,
         inlier_mask=sel_mask.astype(bool) if sel_mask is not None else None,
+        raw_matches=raw_cnt,
+        selected_matches=len(sel_src),
     )

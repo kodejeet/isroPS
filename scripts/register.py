@@ -23,6 +23,7 @@ from lunar_correspondence.config import load_config
 from lunar_correspondence.io.image_loader import load_image
 from lunar_correspondence.io.writers import save_metrics_json, save_registered_image
 from lunar_correspondence.pipeline import run_registration
+from lunar_correspondence.validation import validate_v2_environment
 from lunar_correspondence.visualization.matches import draw_match_lines
 from lunar_correspondence.visualization.registration import plot_registration_overlay
 
@@ -63,9 +64,24 @@ def main():
         action="store_true",
         help="Enable sub-pixel corner refinement on inlier tiepoints for benchmarking",
     )
+    parser.add_argument(
+        "--version",
+        type=str,
+        choices=["v1", "v2"],
+        default=None,
+        help="Registration pipeline version: 'v1' (classical) or 'v2' (learned + MAGSAC++ + CNSFM)",
+    )
     args = parser.parse_args()
 
-    config = load_config(args.config)
+    cfg_path = args.config
+    if args.version == "v2" and args.config == "./configs/default.yaml":
+        cfg_path = "./configs/v2.yaml"
+    config = load_config(cfg_path)
+    if args.version:
+        config["version"] = args.version
+    if config.get("version") == "v2" or args.version == "v2":
+        report = validate_v2_environment(config)
+        print(report.summary_text(use_color=True))
     if args.subpixel:
         if "geometry" not in config:
             config["geometry"] = {}
@@ -73,29 +89,45 @@ def main():
             config["geometry"]["subpixel_refinement"] = {}
         config["geometry"]["subpixel_refinement"]["enabled"] = True
 
+
     source_exists = os.path.isfile(args.source)
     ref_exists = os.path.isfile(args.reference)
+
+    inst = args.source_instrument
+    if inst == "UNKNOWN":
+        s_low = args.source.lower()
+        if "tmc" in s_low:
+            inst = "TMC-2"
+        elif "ohrc" in s_low:
+            inst = "OHRC"
+        elif "iirs" in s_low:
+            inst = "IIRS"
+        else:
+            inst = "TMC-2"
+
+    ref_inst = args.reference_instrument
+    if ref_inst == "UNKNOWN":
+        r_low = args.reference.lower()
+        if "wac" in r_low:
+            ref_inst = "LRO_WAC"
+        elif "lroc" in r_low or "nac" in r_low or "m1" in r_low:
+            ref_inst = "LRO_NAC"
+        else:
+            ref_inst = "LRO_NAC"
+
+    if "profile" not in config or not config["profile"]:
+        from lunar_correspondence.profiles.sensor_profile import detect_sensor_profile
+        is_polar = "15194" in args.source or "south" in args.source.lower() or "polar" in args.source.lower()
+        config["profile"] = detect_sensor_profile(inst, is_polar=is_polar).name
 
     if (
         source_exists
         and ref_exists
         and not (args.source.lower().endswith(".img") or args.reference.lower().endswith(".img"))
     ):
-        source_data = load_image(args.source, instrument=args.source_instrument)
-        ref_data = load_image(args.reference, instrument=args.reference_instrument)
+        source_data = load_image(args.source, instrument=inst)
+        ref_data = load_image(args.reference, instrument=ref_inst)
     else:
-        inst = args.source_instrument
-        if inst == "UNKNOWN":
-            s_low = args.source.lower()
-            if "tmc" in s_low:
-                inst = "TMC-2"
-            elif "ohrc" in s_low:
-                inst = "OHRC"
-            elif "iirs" in s_low:
-                inst = "IIRS"
-            else:
-                inst = "TMC-2"
-
         ref_file = args.reference if ref_exists else ""
         source_data, ref_data, pair_meta = load_windowed_pair(
             instrument=inst,
@@ -104,17 +136,6 @@ def main():
             lroc_filepath=ref_file,
             target_crop_size=512,
         )
-        if "profile" not in config:
-            if inst == "TMC-2":
-                config["profile"] = "TMC2"
-            elif inst == "OHRC":
-                config["profile"] = "OHRC_SIH_5M"
-            elif inst == "IIRS":
-                config["profile"] = (
-                    "IIRS_SOUTH_POLE_WAC"
-                    if "15194" in args.source or "South" in args.source
-                    else "IIRS_EQUATORIAL_WAC"
-                )
 
     reg_result, eval_result = run_registration(source_data, ref_data, config)
 
@@ -143,11 +164,10 @@ def main():
     )
     save_metrics_json(eval_result, metrics_json_path)
 
-    # Rescale coordinates for CSV output if downsampling occurred
-    scale = eval_result.scale_factor if eval_result.scale_factor > 0 else 1.0
+    # run_registration() returns matches in native full-resolution coordinates.
     match_set = reg_result.match_set
-    src_pts = match_set.source_points / scale
-    ref_pts = match_set.reference_points / scale
+    src_pts = match_set.source_points
+    ref_pts = match_set.reference_points
     conf = (
         match_set.confidence
         if match_set.confidence is not None

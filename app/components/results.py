@@ -72,11 +72,12 @@ def prepare_matches_csv(
     Returns:
         CSV string content.
     """
-    scale = scale_factor if scale_factor > 0 else 1.0
+    # run_registration() already maps matches back to native pixel coordinates;
+    # scale_factor is kept only for display/backward-compatible callers.
     match_set = reg_result.match_set
 
-    pts_src = match_set.source_points / scale
-    pts_ref = match_set.reference_points / scale
+    pts_src = np.asarray(match_set.source_points, dtype=np.float32)
+    pts_ref = np.asarray(match_set.reference_points, dtype=np.float32)
     conf = (
         match_set.confidence
         if match_set.confidence is not None

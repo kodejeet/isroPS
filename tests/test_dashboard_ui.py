@@ -54,14 +54,26 @@ def test_dataset_loader_enumeration():
 
 
 def test_footprint_iou_logic():
-    """Verify IoU calculations for normal and failure cases."""
-    # Failure case
-    fail_iou = calculate_footprint_iou("TMC-2", "ch2_tmc_ncn", "M1225104036LC.IMG", "/path/to/0%/M1225104036LC.IMG")
-    assert fail_iou < 0.05
+    """Verify footprint IoU is computed from real geospatial footprints."""
+    # Disjoint catalog center vs TMC-2 footprint => zero overlap.
+    fail_iou = calculate_footprint_iou(
+        "TMC-2",
+        "ch2_tmc_ncn",
+        "M1225104036LC.IMG",
+        "/path/to/0%/M1225104036LC.IMG",
+    )
+    assert fail_iou == 0.0
 
-    # 100% case
-    success_iou = calculate_footprint_iou("TMC-2", "ch2_tmc_ncn", "M1347345441RC.IMG", "/path/to/100%/M1347345441RC.IMG")
-    assert success_iou > 0.15
+    # M134 NAC footprint is contained inside the large TMC-2 swath: positive
+    # geometric IoU (small because the full TMC-2 swath is much larger).
+    success_iou = calculate_footprint_iou(
+        "TMC-2",
+        "ch2_tmc_ncn",
+        "M1347345441RC.IMG",
+        "/path/to/100%/M1347345441RC.IMG",
+    )
+    assert success_iou is not None
+    assert 0.0 < success_iou < 1.0
 
 
 def test_windowed_pair_loading():
@@ -81,7 +93,10 @@ def test_windowed_pair_loading():
     assert ref.array.shape == (512, 512, 1)
     assert src.array.dtype == np.uint8
     assert ref.array.dtype == np.uint8
-    assert meta["footprint_iou"] > 0.15
+    assert meta["footprint_iou"] is not None
+    assert 0.0 < meta["footprint_iou"] <= 1.0
+    assert meta["footprint_overlap_fraction"] == 1.0
+    assert meta["footprint_iou_method"] == "lroc_catalog_corners_polygon"
 
 
 def test_transform_decomposition():

@@ -26,6 +26,9 @@ wheels/
 venv/
 ENV/
 
+# Local SIH / lunar raster archives (large binary inputs; configure via LUNAR_SIH_DATA_DIR)
+datasets/
+
 # Data directory contents (keep directories via .gitkeep)
 data/raw/*
 !data/raw/.gitkeep
